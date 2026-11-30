@@ -37,3 +37,79 @@ jobs:
             which gpac
             gpac -h
             gpac -hx filters
+
+  openssl-ngtcp2-build:
+    if: |
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.labels.*.name, 'test with buildbot')
+
+    runs-on: ubuntu-26.04
+    env:
+      OPENSSL_VERSION: '4.1.0'
+      NGTCP2_VERSION: '1.26.0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl perl pkg-config xz-utils zlib1g-dev libnghttp2-dev libnghttp3-dev
+
+      - name: Build OpenSSL and ngtcp2
+        working-directory: ${{ runner.temp }}
+        run: |
+          prefix="$RUNNER_TEMP/gpac-http3"
+          openssl_archive="openssl-$OPENSSL_VERSION.tar.gz"
+          ngtcp2_archive="ngtcp2-$NGTCP2_VERSION.tar.xz"
+
+          curl --fail --silent --show-error --location --retry 3 --output "$openssl_archive" \
+            "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/$openssl_archive"
+          printf '50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd  %s\n' "$openssl_archive" | sha256sum --check
+          tar -xf "$openssl_archive"
+          cd "openssl-$OPENSSL_VERSION"
+          ./Configure --prefix="$prefix" --libdir=lib shared no-tests
+          make -j"$(nproc)"
+          make install_sw
+          cd "$RUNNER_TEMP"
+
+          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          test "$(pkg-config --modversion openssl)" = "$OPENSSL_VERSION"
+          "$prefix/bin/openssl" version
+
+          curl --fail --silent --show-error --location --retry 3 --output "$ngtcp2_archive" \
+            "https://github.com/ngtcp2/ngtcp2/releases/download/v$NGTCP2_VERSION/$ngtcp2_archive"
+          printf '7804aa0fa1c39942ba322a90805824c37231f7675b08d0c3cc4332858a7b085e  %s\n' "$ngtcp2_archive" | sha256sum --check
+          tar -xf "$ngtcp2_archive"
+          cd "ngtcp2-$NGTCP2_VERSION"
+          ./configure --prefix="$prefix" --libdir="$prefix/lib" --enable-lib-only --with-openssl
+          make -j"$(nproc)"
+          make install
+          test "$(pkg-config --modversion libngtcp2_crypto_ossl)" = "$NGTCP2_VERSION"
+
+          printf 'PKG_CONFIG_PATH=%s\n' "$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+
+      - name: Build and check GPAC
+        run: |
+          ./configure --use-gnutls=no --use-ssl=system --quic-backend=ngtcp2 \
+            --use-ngtcp2=system --use-nghttp2=system --use-nghttp3=system
+          grep -Fx 'HAS_GNUTLS=no' config.mak
+          grep -Fx '#define GPAC_HAS_SSL' config.h
+          grep -Fx '#define GPAC_HAS_NGTCP2' config.h
+          make -j"$(nproc)"
+
+          export LD_LIBRARY_PATH="$PWD/bin/gcc:$LD_LIBRARY_PATH"
+          linked_libraries=$(ldd bin/gcc/gpac)
+          grep -F "=> $RUNNER_TEMP/gpac-http3/lib/libssl.so.4 " <<< "$linked_libraries"
+          grep -F "=> $RUNNER_TEMP/gpac-http3/lib/libngtcp2_crypto_ossl.so." <<< "$linked_libraries"
+          bin/gcc/gpac -p=0 -h bin
+
+      - name: Run HTTP tests
+        run: |
+          git submodule update --init testsuite
+          export PATH="$GITHUB_WORKSPACE/bin/gcc:$PATH"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/bin/gcc:$LD_LIBRARY_PATH"
+          cd testsuite
+          ./make_tests.sh -p=0 -precommit scripts/http.sh scripts/out_http.sh
